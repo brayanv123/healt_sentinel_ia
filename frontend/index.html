@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>OpenEMR Privacy Sentinel</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.6/dist/purify.min.js"></script>
+  </head>
+  <body>
+    <main class="dashboard">
+      <aside class="sidebar">
+        <div class="brand"><span class="brand-mark">S</span><span>Sentinel</span></div>
+        <p class="eyebrow">OPENEMR SECURITY BRIDGE</p>
+        <h2>System status</h2>
+        <div class="status-list">
+          <div class="status-item"><span id="mysql-badge" class="badge pending"></span>MySQL <small id="mysql-label">Checking…</small></div>
+          <div class="status-item"><span id="spacy-badge" class="badge pending"></span>SpaCy / Presidio <small id="spacy-label">Checking…</small></div>
+          <div class="status-item"><span id="mistral-badge" class="badge pending"></span>Mistral AI <small id="mistral-label">Checking…</small></div>
+          <div class="status-item"><span id="gemini-badge" class="badge pending"></span>Gemini AI <small id="gemini-label">Checking…</small></div>
+        </div>
+        <div class="api-config">
+          <label for="llm-provider">LLM provider</label>
+          <select id="llm-provider">
+            <option value="mistral">Mistral AI</option>
+            <option value="gemini">Google Gemini</option>
+          </select>
+          <label for="api-url">API base URL</label>
+          <input id="api-url" type="url" value="http://localhost:8000" />
+          <button id="save-api-url" class="secondary">Reconnect</button>
+        </div>
+      </aside>
+
+      <section class="chat-panel">
+        <header><div><p class="eyebrow">CONVERSATIONAL AUDITOR</p><h1>Privacy operations center</h1></div><button id="clear-chat" class="secondary">Clear chat</button></header>
+        <div id="chat-messages" class="messages" aria-live="polite">
+          <article class="message assistant"><div class="message-label">SENTINEL</div><div class="bubble">Ask me to audit OpenEMR privacy risks, detect PII, anonymize text, or inspect access anomalies.</div></article>
+        </div>
+        <div class="quick-actions" aria-label="Quick actions">
+          <button data-prompt="Calculate the current k-anonymity risk in OpenEMR.">K-anonymity audit</button>
+          <button data-prompt="Run a sampling audit of encounter notes for PII exposure.">Sample PII audit</button>
+          <button data-prompt="Inspect OpenEMR access logs for anomalous activity.">Analyze access logs</button>
+          <button data-prompt="Scan the database text columns for PII, using a sample of 30 records per column.">Scan database</button>
+        </div>
+        <form id="chat-form" class="composer"><textarea id="message-input" rows="2" placeholder="Ask the privacy auditor…" required></textarea><button id="send-button" type="submit">Send <span aria-hidden="true">→</span></button></form>
+      </section>
+
+      <aside class="inspector">
+        <p class="eyebrow">ACTIVITY</p><h2>Tools Inspector</h2>
+        <p id="tools-empty" class="muted">No tools executed yet.</p>
+        <ol id="tools-list" class="tools-list"></ol>
+        <div id="connection-error" class="connection-error" hidden></div>
+      </aside>
+    </main>
+    <script src="/static/app.js"></script>
+  </body>
+</html>
