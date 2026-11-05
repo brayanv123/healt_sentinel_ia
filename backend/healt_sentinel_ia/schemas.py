@@ -39,6 +39,16 @@ class TextScanResponse(BaseModel):
     total_findings: int
 
 
+class PhiTextRequest(TextScanRequest):
+    """Text submitted to the clinical PHI classifier."""
+
+    language: str = Field(default="en", pattern=r"^(en|es)$", description="Clinical text language; English is the default.")
+
+
+class PhiTextResponse(TextScanResponse):
+    risk_level: Literal["none", "low", "medium", "critical"]
+
+
 class AnonymizeResponse(BaseModel):
     anonymized_text: str
     alterations: list[EntityResult]

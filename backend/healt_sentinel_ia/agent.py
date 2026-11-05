@@ -32,10 +32,14 @@ GEMINI_MODEL = "gemini-2.5-flash"
 MISTRAL_MODEL = "ministral-3b-2512"  # También puede ser "mistral-small-latest".
 
 from .tools import LOCAL_TOOLS, TOOLS_SCHEMA
+from .audit_log import record_tool_access, start_timer
 
 logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """Eres un Auditor Senior de Privacidad y Ciberseguridad para OpenEMR.
+Cuando el usuario pregunte por datos clínicos, diagnósticos, recetas, procedimientos, HIPAA,
+exposición PHI o filtración de información médica, usa scan_phi_text para texto aportado y
+analyze_phi_exposure para estadísticas de las tablas clínicas. No expongas valores PHI crudos.
 Explica resultados de forma precisa y accionable. Usa herramientas para consultas de auditoría
 cuando sean necesarias. Para notas en ingles usa language='en'; para espanol usa language='es'.
 Nunca inventes resultados, nunca solicites ni reveles valores PHI, y
@@ -120,14 +124,17 @@ def run_mistral_agent(user_message: str, chat_history: list[dict[str, Any]] | No
             return {"response": final_text, "history": final_history, "tools_executed": tools_executed, "provider": "mistral"}
         for call in calls:
             tool_name = call.function.name
+            started = start_timer()
             try:
                 arguments = json.loads(call.function.arguments or "{}")
                 if tool_name not in LOCAL_TOOLS or not isinstance(arguments, dict):
                     raise ValueError("Requested tool or arguments are invalid")
                 output: Any = LOCAL_TOOLS[tool_name](**arguments)
                 tools_executed.append(tool_name)
+                record_tool_access("mistral", tool_name, True, (start_timer() - started) * 1000)
             except Exception as exc:
                 output = {"error": str(exc)}
+                record_tool_access("mistral", tool_name, False, (start_timer() - started) * 1000, str(exc))
             messages.append({"role": "tool", "name": tool_name, "content": json.dumps(output, ensure_ascii=False, default=str), "tool_call_id": call.id})
     raise RuntimeError("Mistral exceeded the maximum permitted tool-calling rounds")
 
@@ -149,8 +156,15 @@ def run_gemini_agent(user_message: str, chat_history: list[dict[str, Any]] | Non
     def tracked_tool(name: str, function: Any) -> Any:
         @wraps(function)
         def invoke(*args: Any, **kwargs: Any) -> Any:
+            started = start_timer()
             tools_executed.append(name)
-            return function(*args, **kwargs)
+            try:
+                result = function(*args, **kwargs)
+                record_tool_access("gemini", name, True, (start_timer() - started) * 1000)
+                return result
+            except Exception as exc:
+                record_tool_access("gemini", name, False, (start_timer() - started) * 1000, str(exc))
+                raise
         return invoke
 
     gemini_tools = [tracked_tool(name, function) for name, function in LOCAL_TOOLS.items()]

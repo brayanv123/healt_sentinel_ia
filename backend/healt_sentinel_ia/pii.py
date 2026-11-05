@@ -3,10 +3,10 @@
 from functools import lru_cache
 from typing import Any
 
-from presidio_analyzer import AnalyzerEngine
-from presidio_analyzer.nlp_engine import NlpEngineProvider
 from presidio_anonymizer import AnonymizerEngine
 from presidio_anonymizer.entities import OperatorConfig
+
+from .phi import phi_analyzer
 
 
 class NlpUnavailableError(RuntimeError):
@@ -14,24 +14,10 @@ class NlpUnavailableError(RuntimeError):
 
 
 @lru_cache(maxsize=1)
-def analyzer() -> AnalyzerEngine:
-    """Create an English/Spanish Presidio engine lazily.
-
-    Install models with ``uv run python -m spacy download es_core_news_lg`` and
-    ``uv run python -m spacy download en_core_web_lg``.
-    Lazy loading lets /health give a useful diagnostic when it is absent.
-    """
+def analyzer() -> Any:
+    """Return the shared PHI-aware Presidio engine."""
     try:
-        provider = NlpEngineProvider(
-            nlp_configuration={
-                "nlp_engine_name": "spacy",
-                "models": [
-                    {"lang_code": "es", "model_name": "es_core_news_lg"},
-                    {"lang_code": "en", "model_name": "en_core_web_lg"},
-                ],
-            }
-        )
-        return AnalyzerEngine(nlp_engine=provider.create_engine(), supported_languages=["es", "en"])
+        return phi_analyzer()
     except Exception as exc:  # model loading errors vary by spaCy version
         raise NlpUnavailableError(f"Presidio English/Spanish models unavailable: {exc}") from exc
 

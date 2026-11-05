@@ -20,8 +20,9 @@ from .agent import (
 from .config import settings
 from .database import DatabaseError, fetch_one, table_column_exists, quote_identifier
 from .pii import NlpUnavailableError, anonymize, detect
-from .schemas import AnonymizeRequest, AnonymizeResponse, ChatRequest, ChatResponse, TableScanRequest, TextScanRequest, TextScanResponse
+from .schemas import AnonymizeRequest, AnonymizeResponse, ChatRequest, ChatResponse, PhiTextRequest, PhiTextResponse, TableScanRequest, TextScanRequest, TextScanResponse
 from .tools import scan_full_database
+from .phi import analyze_phi_exposure, scan_phi_text
 
 app = FastAPI(title="OpenEMR Security & Privacy Bridge", version="1.0.0")
 app.add_middleware(
@@ -110,6 +111,14 @@ def scan_text(payload: TextScanRequest) -> dict[str, Any]:
         raise _http_error(exc) from exc
 
 
+@app.post("/scan/phi-text", response_model=PhiTextResponse)
+def scan_phi_text_endpoint(payload: PhiTextRequest) -> dict[str, Any]:
+    try:
+        return scan_phi_text(payload.text, payload.language)
+    except Exception as exc:
+        raise _http_error(exc) from exc
+
+
 @app.post("/scan/table")
 def scan_table(payload: TableScanRequest) -> dict[str, Any]:
     try:
@@ -168,11 +177,19 @@ def get_anomaly_logs(contamination: float = Query(0.05, gt=0, le=0.5)) -> dict[s
         raise _http_error(exc) from exc
 
 
+@app.get("/stats/phi-analysis")
+def get_phi_analysis(sample_limit: int = Query(100, ge=1, le=1000)) -> dict[str, Any]:
+    try:
+        return analyze_phi_exposure(sample_limit)
+    except Exception as exc:
+        raise _http_error(exc) from exc
+
+
 @app.get("/scan/full-database")
-def get_full_database_scan(sample_per_table: int = Query(30, ge=1, le=100)) -> dict[str, Any]:
+def get_full_database_scan(sample_per_table: int = Query(30, ge=1, le=100), workers: int | None = Query(None, ge=1, le=8)) -> dict[str, Any]:
     """Scan text-column samples across OpenEMR without returning raw PHI."""
     try:
-        return scan_full_database(sample_per_table)
+        return scan_full_database(sample_per_table, workers)
     except Exception as exc:
         raise _http_error(exc) from exc
 

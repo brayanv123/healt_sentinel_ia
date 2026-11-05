@@ -15,6 +15,8 @@ class Settings:
         item.strip() for item in os.getenv("CORS_ORIGINS", "*").split(",") if item.strip()
     )
     max_scan_limit: int = int(os.getenv("MAX_SCAN_LIMIT", "1000"))
+    # Two tables at a time balances database concurrency with NLP contention.
+    max_db_scan_workers: int = min(8, max(1, int(os.getenv("MAX_DB_SCAN_WORKERS", "2"))))
 
 
 settings = Settings()
