@@ -1,6 +1,7 @@
 """FastAPI application for OpenEMR privacy and security auditing."""
 
 from pathlib import Path
+import logging
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query
@@ -23,6 +24,16 @@ from .pii import NlpUnavailableError, anonymize, detect
 from .schemas import AnonymizeRequest, AnonymizeResponse, ChatRequest, ChatResponse, PhiTextRequest, PhiTextResponse, TableScanRequest, TextScanRequest, TextScanResponse
 from .tools import scan_full_database
 from .phi import analyze_phi_exposure, scan_phi_text
+
+
+class _SuppressModelsProbeLog(logging.Filter):
+    """Keep the console focused on application requests, not external probes."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return "/v1/models" not in record.getMessage()
+
+
+logging.getLogger("uvicorn.access").addFilter(_SuppressModelsProbeLog())
 
 app = FastAPI(title="OpenEMR Security & Privacy Bridge", version="1.0.0")
 app.add_middleware(
