@@ -118,7 +118,7 @@ function scrollMessages() {
   elements.messages.scrollTo({ top: elements.messages.scrollHeight, behavior: "smooth" });
 }
 
-function addMessage(role, text) {
+function addMessage(role, text, visuals = {}) {
   const article = document.createElement("article");
   article.className = `message ${role}`;
 
@@ -131,9 +131,75 @@ function addMessage(role, text) {
   bubble.innerHTML = markdown(text);
 
   article.append(label, bubble);
+  if (role === "assistant" && ((visuals.cards || []).length || (visuals.charts || []).length)) {
+    renderVisuals(article, visuals);
+  }
   elements.messages.append(article);
   scrollMessages();
   return article;
+}
+
+function renderVisuals(article, visuals) {
+  const section = document.createElement("section");
+  section.className = "audit-visuals";
+  section.setAttribute("aria-label", "Resumen visual de la auditoría");
+
+  const cards = Array.isArray(visuals.cards) ? visuals.cards.slice(0, 6) : [];
+  if (cards.length) {
+    const grid = document.createElement("div");
+    grid.className = "metric-grid";
+    cards.forEach((card) => {
+      const item = document.createElement("div");
+      item.className = `metric-card ${["success", "danger"].includes(card.tone) ? card.tone : ""}`;
+      const label = document.createElement("span");
+      label.textContent = String(card.label || "Métrica");
+      const value = document.createElement("strong");
+      value.textContent = String(card.value ?? "—");
+      const detail = document.createElement("small");
+      detail.textContent = String(card.detail || "");
+      item.append(label, value, detail);
+      grid.append(item);
+    });
+    section.append(grid);
+  }
+
+  const charts = Array.isArray(visuals.charts) ? visuals.charts.slice(0, 2) : [];
+  if (charts.length) {
+    const grid = document.createElement("div");
+    grid.className = "chart-grid";
+    charts.forEach((spec, index) => {
+      if (!Array.isArray(spec.labels) || !Array.isArray(spec.values) || !spec.labels.length) return;
+      const figure = document.createElement("figure");
+      figure.className = "audit-chart";
+      const title = document.createElement("figcaption");
+      title.textContent = String(spec.title || "Distribución de hallazgos");
+      const canvas = document.createElement("canvas");
+      canvas.setAttribute("role", "img");
+      canvas.setAttribute("aria-label", title.textContent);
+      figure.append(title, canvas);
+      grid.append(figure);
+      drawChart(canvas, spec, index);
+    });
+    if (grid.children.length) section.append(grid);
+  }
+  if (section.children.length) article.append(section);
+}
+
+function drawChart(canvas, spec, index) {
+  if (!window.Chart) return;
+  const palette = ["#5ee6bd", "#63a9ff", "#a88bff", "#e6b55d", "#ff7284", "#56c7d9"];
+  const labels = spec.labels.map((label) => String(label).replaceAll("_", " "));
+  const values = spec.values.map((value) => Number(value) || 0);
+  const type = spec.type === "doughnut" ? "doughnut" : "bar";
+  new window.Chart(canvas, {
+    type,
+    data: { labels, datasets: [{ data: values, backgroundColor: labels.map((_, i) => palette[(i + index) % palette.length]), borderWidth: 0, borderRadius: type === "bar" ? 5 : 0 }] },
+    options: {
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend: { display: type === "doughnut", labels: { color: "#c9d8eb", boxWidth: 9, padding: 12 } }, tooltip: { callbacks: { label: (ctx) => `${ctx.label}: ${ctx.raw}${spec.unit ? ` ${spec.unit}` : ""}` } } },
+      scales: type === "bar" ? { x: { ticks: { color: "#91a5bf", maxRotation: 35 }, grid: { display: false } }, y: { beginAtZero: true, ticks: { color: "#91a5bf" }, grid: { color: "rgba(132,164,210,.12)" } } } : {},
+    },
+  });
 }
 
 function setLoading(loading) {
@@ -263,7 +329,7 @@ async function sendMessage(message = elements.input.value.trim()) {
     if (!response.ok) throw new Error(describeError(response, payload));
 
     loading.remove();
-    addMessage("assistant", payload?.response ?? "");
+    addMessage("assistant", payload?.response ?? "", { cards: payload?.cards, charts: payload?.charts });
     state.history = (payload?.history || state.history).slice(-MAX_HISTORY_MESSAGES);
     renderTools(payload?.tools_executed);
   } catch (error) {

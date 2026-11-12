@@ -70,3 +70,5 @@ class ChatResponse(BaseModel):
     history: list[ChatHistoryMessage]
     tools_executed: list[str] = Field(default_factory=list)
     provider: Literal["mistral", "gemini"]
+    cards: list[dict[str, str]] = Field(default_factory=list)
+    charts: list[dict[str, Any]] = Field(default_factory=list)

@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,7 @@ MISTRAL_MODEL = "ministral-3b-2512"  # También puede ser "mistral-small-latest"
 
 from .tools import LOCAL_TOOLS, TOOLS_SCHEMA
 from .audit_log import record_tool_access, start_timer
+from .presentation import build_visual_summary
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +46,75 @@ Explica resultados de forma precisa y accionable. Usa herramientas para consulta
 cuando sean necesarias. Para notas en ingles usa language='en'; para espanol usa language='es'.
 Nunca inventes resultados, nunca solicites ni reveles valores PHI, y
 recuerda que todas las herramientas de base de datos son estrictamente de solo lectura."""
+
+
+# The model is still allowed to choose additional tools, but an explicit user
+# request must have a deterministic first tool.  This is intentionally kept
+# here, before the provider-specific loops, so Mistral and Gemini behave the
+# same way.
+_TOOL_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("calculate_k_anonymity", ("k-anonimidad", "k anonimidad", "k-anonymity", "k anonymity", "k_anonymity")),
+    ("run_sampling_audit", ("auditoría por muestreo", "auditoria por muestreo", "sampling audit", "run_sampling_audit")),
+    ("detect_anomaly_logs", ("anomalías de acceso", "anomalias de acceso", "anomaly logs", "detect_anomaly_logs")),
+    ("anonymize_text_pii", ("anonimiza", "anonimizar", "anonymize_text_pii")),
+    ("scan_full_database", ("scan full database", "escaneo completo de la base", "escaneo completo de base", "base de datos completa", "toda la base de datos", "scan_full_database")),
+    ("analyze_phi_exposure", ("exposición phi", "exposicion phi", "phi exposure", "analyze_phi_exposure")),
+    ("scan_phi_text", ("scan phi text", "analiza el texto phi", "analiza texto phi", "scan_phi_text")),
+    ("scan_text_pii", ("scan pii", "analiza pii", "detecta pii", "scan_text_pii")),
+)
+
+
+def _forced_tool_for_request(user_message: str) -> str | None:
+    """Return the tool explicitly requested by the user, if there is one."""
+    normalized = " ".join(user_message.casefold().split())
+
+    # Exact tool names have priority over natural-language intent matching.
+    for tool_name in LOCAL_TOOLS:
+        if re.search(rf"(?<![a-z0-9_]){re.escape(tool_name)}(?![a-z0-9_])", normalized):
+            return tool_name
+
+    for tool_name, aliases in _TOOL_ALIASES:
+        if any(alias in normalized for alias in aliases):
+            return tool_name
+
+    # PHI text is the appropriate deterministic route when the request refers
+    # to supplied text; database-wide PHI exposure has its own tool above.
+    if re.search(r"\bphi\b", normalized) and re.search(r"texto|text|nota|documento|mensaje", normalized):
+        return "scan_phi_text"
+    if re.search(r"\bphi\b", normalized):
+        return "analyze_phi_exposure"
+    return None
+
+
+def _forced_tool_arguments(tool_name: str, user_message: str) -> dict[str, Any]:
+    """Build safe defaults for a tool that was explicitly requested."""
+    if tool_name in {"scan_text_pii", "scan_phi_text", "anonymize_text_pii"}:
+        language = "es" if re.search(r"\b(el|la|los|las|un|una|texto|nota|analiza|hazme)\b", user_message.casefold()) else "en"
+        return {"text": user_message, "language": language}
+    return {}
+
+
+def _run_forced_tool(provider: str, tool_name: str, user_message: str) -> tuple[dict[str, Any], bool]:
+    """Execute the requested tool before giving control to the LLM."""
+    started = start_timer()
+    try:
+        result = LOCAL_TOOLS[tool_name](**_forced_tool_arguments(tool_name, user_message))
+        record_tool_access(provider, tool_name, True, (start_timer() - started) * 1000)
+        return result, True
+    except Exception as exc:
+        record_tool_access(provider, tool_name, False, (start_timer() - started) * 1000, str(exc))
+        return {"error": str(exc)}, False
+
+
+def _with_forced_result(user_message: str, tool_name: str, result: dict[str, Any]) -> str:
+    """Give the model the mandatory tool result without exposing protocol details."""
+    return (
+        f"{user_message}\n\n"
+        f"[HERRAMIENTA OBLIGATORIA YA EJECUTADA: {tool_name}]\n"
+        "Usa este resultado como fuente principal. No repitas esta herramienta; "
+        "puedes ejecutar otra como complemento si aporta valor:\n"
+        f"{json.dumps(result, ensure_ascii=False, default=str)}"
+    )
 
 
 class AgentConfigurationError(RuntimeError):
@@ -86,9 +157,18 @@ def run_mistral_agent(user_message: str, chat_history: list[dict[str, Any]] | No
         raise AgentConfigurationError("mistralai is not installed; run `uv sync`") from exc
 
     history = list(chat_history or [])
-    messages: list[Any] = [{"role": "system", "content": SYSTEM_PROMPT}, *history, {"role": "user", "content": user_message}]
-    client = Mistral(api_key=MISTRAL_API_KEY)
+    forced_tool = _forced_tool_for_request(user_message)
     tools_executed: list[str] = []
+    tool_results: list[tuple[str, dict[str, Any]]] = []
+    llm_user_message = user_message
+    if forced_tool:
+        forced_result, forced_success = _run_forced_tool("mistral", forced_tool, user_message)
+        if forced_success:
+            tools_executed.append(forced_tool)
+            tool_results.append((forced_tool, forced_result))
+        llm_user_message = _with_forced_result(user_message, forced_tool, forced_result)
+    messages: list[Any] = [{"role": "system", "content": SYSTEM_PROMPT}, *history, {"role": "user", "content": llm_user_message}]
+    client = Mistral(api_key=MISTRAL_API_KEY)
     # A bounded loop prevents runaway costs if the model repeatedly requests a tool.
     for _ in range(4):
         try:
@@ -121,7 +201,7 @@ def run_mistral_agent(user_message: str, chat_history: list[dict[str, Any]] | No
                 {"role": "user", "content": user_message},
                 {"role": "assistant", "content": final_text},
             ]
-            return {"response": final_text, "history": final_history, "tools_executed": tools_executed, "provider": "mistral"}
+            return {"response": final_text, "history": final_history, "tools_executed": tools_executed, "provider": "mistral", **build_visual_summary(tool_results)}
         for call in calls:
             tool_name = call.function.name
             started = start_timer()
@@ -131,6 +211,8 @@ def run_mistral_agent(user_message: str, chat_history: list[dict[str, Any]] | No
                     raise ValueError("Requested tool or arguments are invalid")
                 output: Any = LOCAL_TOOLS[tool_name](**arguments)
                 tools_executed.append(tool_name)
+                if isinstance(output, dict):
+                    tool_results.append((tool_name, output))
                 record_tool_access("mistral", tool_name, True, (start_timer() - started) * 1000)
             except Exception as exc:
                 output = {"error": str(exc)}
@@ -152,6 +234,15 @@ def run_gemini_agent(user_message: str, chat_history: list[dict[str, Any]] | Non
 
     history = list(chat_history or [])
     tools_executed: list[str] = []
+    tool_results: list[tuple[str, dict[str, Any]]] = []
+    forced_tool = _forced_tool_for_request(user_message)
+    llm_user_message = user_message
+    if forced_tool:
+        forced_result, forced_success = _run_forced_tool("gemini", forced_tool, user_message)
+        if forced_success:
+            tools_executed.append(forced_tool)
+            tool_results.append((forced_tool, forced_result))
+        llm_user_message = _with_forced_result(user_message, forced_tool, forced_result)
 
     def tracked_tool(name: str, function: Any) -> Any:
         @wraps(function)
@@ -160,6 +251,8 @@ def run_gemini_agent(user_message: str, chat_history: list[dict[str, Any]] | Non
             tools_executed.append(name)
             try:
                 result = function(*args, **kwargs)
+                if isinstance(result, dict):
+                    tool_results.append((name, result))
                 record_tool_access("gemini", name, True, (start_timer() - started) * 1000)
                 return result
             except Exception as exc:
@@ -170,7 +263,7 @@ def run_gemini_agent(user_message: str, chat_history: list[dict[str, Any]] | Non
     gemini_tools = [tracked_tool(name, function) for name, function in LOCAL_TOOLS.items()]
     contents = [
         {"role": "model" if item["role"] == "assistant" else "user", "parts": [{"text": item["content"]}]}
-        for item in [*history, {"role": "user", "content": user_message}]
+        for item in [*history, {"role": "user", "content": llm_user_message}]
     ]
     try:
         client = genai.Client(api_key=GEMINI_API_KEY)
@@ -193,6 +286,7 @@ def run_gemini_agent(user_message: str, chat_history: list[dict[str, Any]] | Non
         "history": [*history, {"role": "user", "content": user_message}, {"role": "assistant", "content": final_text}],
         "tools_executed": tools_executed,
         "provider": "gemini",
+        **build_visual_summary(tool_results),
     }
 
 
