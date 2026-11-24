@@ -62,13 +62,13 @@ class ChatHistoryMessage(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=100_000)
     history: list[ChatHistoryMessage] = Field(default_factory=list, max_length=50)
-    provider: Literal["mistral", "gemini"] = "mistral"
+    provider: Literal["mistral", "gemini", "groq"] = "mistral"
 
 
 class ChatResponse(BaseModel):
     response: str
     history: list[ChatHistoryMessage]
     tools_executed: list[str] = Field(default_factory=list)
-    provider: Literal["mistral", "gemini"]
+    provider: Literal["mistral", "gemini", "groq"]
     cards: list[dict[str, str]] = Field(default_factory=list)
     charts: list[dict[str, Any]] = Field(default_factory=list)

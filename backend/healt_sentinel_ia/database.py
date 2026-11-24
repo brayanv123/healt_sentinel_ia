@@ -24,7 +24,7 @@ def _assert_read_only(sql: str) -> None:
 
 
 @contextmanager
-def cursor() -> Iterator[Any]:
+def cursor(buffered: bool = True) -> Iterator[Any]:
     connection = None
     db_cursor = None
     try:
@@ -36,7 +36,10 @@ def cursor() -> Iterator[Any]:
             password=settings.mysql_password,
             connection_timeout=5,
         )
-        db_cursor = connection.cursor(dictionary=True)
+        # Unbuffered cursors let long read-only scans consume rows one at a
+        # time instead of loading an entire OpenEMR table into application
+        # memory.
+        db_cursor = connection.cursor(dictionary=True, buffered=buffered)
         yield db_cursor
     except mysql.connector.Error as exc:
         raise DatabaseError(str(exc)) from exc
@@ -59,6 +62,15 @@ def fetch_one(sql: str, params: Sequence[Any] | None = None) -> dict[str, Any] |
     with cursor() as db_cursor:
         db_cursor.execute(sql, params or ())
         return db_cursor.fetchone()
+
+
+def iter_rows(sql: str, params: Sequence[Any] | None = None) -> Iterator[dict[str, Any]]:
+    """Stream rows from a read-only query without buffering its full result."""
+    _assert_read_only(sql)
+    with cursor(buffered=False) as db_cursor:
+        db_cursor.execute(sql, params or ())
+        for row in db_cursor:
+            yield row
 
 
 def table_column_exists(table_name: str, column_name: str) -> bool:

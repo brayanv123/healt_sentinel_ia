@@ -9,7 +9,7 @@ from typing import Any
 
 
 def _load_local_env() -> None:
-    """Load the Mistral key from a project-local, Git-ignored .env file."""
+    """Load provider keys from a project-local, Git-ignored .env file."""
     env_path = Path(__file__).resolve().parents[2] / ".env"
     if not env_path.is_file():
         return
@@ -19,7 +19,7 @@ def _load_local_env() -> None:
             continue
         key, value = line.split("=", 1)
         key = key.strip()
-        if key in {"MISTRAL_API_KEY", "GEMINI_API_KEY"} and not os.environ.get(key):
+        if key in {"MISTRAL_API_KEY", "GEMINI_API_KEY", "GROQ_API_KEY"} and not os.environ.get(key):
             os.environ[key] = value.strip().strip("\"'")
 
 
@@ -29,7 +29,9 @@ _load_local_env()
 # Reemplaza 'TU_MISTRAL_API_KEY_AQUI' con tu API Key real de Mistral o defínela en tu entorno.
 MISTRAL_API_KEY = os.environ.get("MISTRAL_API_KEY", "TU_MISTRAL_API_KEY_AQUI")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "TU_GEMINI_API_KEY_AQUI")
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GEMINI_MODEL = "gemini-2.5-flash"
+GROQ_MODEL = "qwen/qwen3.8-27b"
 MISTRAL_MODEL = "ministral-3b-2512"  # También puede ser "mistral-small-latest".
 
 from .tools import LOCAL_TOOLS, TOOLS_SCHEMA
@@ -46,6 +48,12 @@ Explica resultados de forma precisa y accionable. Usa herramientas para consulta
 cuando sean necesarias. Para notas en ingles usa language='en'; para espanol usa language='es'.
 Nunca inventes resultados, nunca solicites ni reveles valores PHI, y
 recuerda que todas las herramientas de base de datos son estrictamente de solo lectura."""
+
+
+GROQ_SYSTEM_PROMPT = f"""{SYSTEM_PROMPT}
+Responde siempre en español con precisión técnica. Prioriza las herramientas disponibles
+para cualquier consulta que requiera datos o acciones del sistema. Nunca inventes ni
+supongas resultados de herramientas: informa solamente los resultados que estas devuelvan."""
 
 
 # The model is still allowed to choose additional tools, but an explicit user
@@ -141,10 +149,56 @@ def gemini_is_configured() -> bool:
     return bool(GEMINI_API_KEY and GEMINI_API_KEY != "TU_GEMINI_API_KEY_AQUI")
 
 
+def groq_is_configured() -> bool:
+    return bool(GROQ_API_KEY)
+
+
 def _serializable_message(message: Any) -> dict[str, Any]:
     if hasattr(message, "model_dump"):
         return message.model_dump(exclude_none=True)
     return dict(message)
+
+
+_THINK_BLOCK = re.compile(r"<think>.*?</think>\s*", re.IGNORECASE | re.DOTALL)
+
+
+def _visible_model_content(content: str | None) -> str:
+    """Remove Qwen reasoning markup before it reaches browser-visible history."""
+    text = _THINK_BLOCK.sub("", content or "")
+    # A malformed or unfinished reasoning block must never leak into the answer.
+    if "<think>" in text.casefold():
+        text = re.split(r"<think>", text, maxsplit=1, flags=re.IGNORECASE)[0]
+    return text.strip()
+
+
+def _collect_groq_stream(stream: Any) -> tuple[str, list[dict[str, Any]]]:
+    """Collect streamed text and fragmented OpenAI-compatible Groq tool calls."""
+    content_parts: list[str] = []
+    calls_by_index: dict[int, dict[str, Any]] = {}
+    for chunk in stream:
+        choices = getattr(chunk, "choices", None) or []
+        if not choices:
+            continue
+        delta = getattr(choices[0], "delta", None)
+        if delta is None:
+            continue
+        if getattr(delta, "content", None):
+            content_parts.append(delta.content)
+        for tool_call in getattr(delta, "tool_calls", None) or []:
+            index = getattr(tool_call, "index", 0)
+            call = calls_by_index.setdefault(
+                index,
+                {"id": None, "type": "function", "function": {"name": "", "arguments": ""}},
+            )
+            if getattr(tool_call, "id", None):
+                call["id"] = tool_call.id
+            function = getattr(tool_call, "function", None)
+            if function is not None:
+                if getattr(function, "name", None):
+                    call["function"]["name"] += function.name
+                if getattr(function, "arguments", None):
+                    call["function"]["arguments"] += function.arguments
+    return "".join(content_parts), [calls_by_index[index] for index in sorted(calls_by_index)]
 
 
 def run_mistral_agent(user_message: str, chat_history: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -219,6 +273,99 @@ def run_mistral_agent(user_message: str, chat_history: list[dict[str, Any]] | No
                 record_tool_access("mistral", tool_name, False, (start_timer() - started) * 1000, str(exc))
             messages.append({"role": "tool", "name": tool_name, "content": json.dumps(output, ensure_ascii=False, default=str), "tool_call_id": call.id})
     raise RuntimeError("Mistral exceeded the maximum permitted tool-calling rounds")
+
+
+def run_groq_agent(user_message: str, chat_history: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Run Groq/Qwen with streamed OpenAI-compatible local function calling."""
+    if not groq_is_configured():
+        raise AgentConfigurationError("GROQ_API_KEY is not configured")
+    try:
+        from groq import Groq
+    except ImportError as exc:
+        raise AgentConfigurationError("groq is not installed; run `uv sync`") from exc
+
+    history = list(chat_history or [])
+    tools_executed: list[str] = []
+    tool_results: list[tuple[str, dict[str, Any]]] = []
+    forced_tool = _forced_tool_for_request(user_message)
+    llm_user_message = user_message
+    if forced_tool:
+        forced_result, forced_success = _run_forced_tool("groq", forced_tool, user_message)
+        if forced_success:
+            tools_executed.append(forced_tool)
+            tool_results.append((forced_tool, forced_result))
+        llm_user_message = _with_forced_result(user_message, forced_tool, forced_result)
+
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": GROQ_SYSTEM_PROMPT},
+        *history,
+        {"role": "user", "content": llm_user_message},
+    ]
+    client = Groq(api_key=GROQ_API_KEY)
+    # Keep protocol messages only within this bounded request, as Mistral does.
+    for _ in range(4):
+        try:
+            stream = client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=messages,
+                tools=TOOLS_SCHEMA,
+                tool_choice="auto",
+                temperature=0.6,
+                max_completion_tokens=2048,
+                top_p=0.95,
+                reasoning_effort="default",
+                stream=True,
+                stop=None,
+            )
+            assistant_content, calls = _collect_groq_stream(stream)
+        except Exception as exc:
+            if getattr(exc, "status_code", None) == 429:
+                retry_after = getattr(exc, "headers", {}).get("retry-after")
+                logger.warning("Groq rate limit reached; retry_after=%s", retry_after)
+                raise AgentRateLimitError(retry_after) from exc
+            logger.exception("Groq chat completion failed")
+            raise AgentProviderError(
+                "Groq could not process the request. Verify GROQ_API_KEY, "
+                "GROQ_MODEL, network access, and account quota."
+            ) from exc
+
+        if not calls:
+            final_text = _visible_model_content(assistant_content)
+            if not final_text:
+                final_text = "Groq did not return a visible text response."
+            return {
+                "response": final_text,
+                "history": [*history, {"role": "user", "content": user_message}, {"role": "assistant", "content": final_text}],
+                "tools_executed": tools_executed,
+                "provider": "groq",
+                **build_visual_summary(tool_results),
+            }
+
+        # Groq needs the assistant tool-call message before every tool result.
+        messages.append({"role": "assistant", "content": assistant_content or None, "tool_calls": calls})
+        for call in calls:
+            tool_name = call["function"]["name"]
+            started = start_timer()
+            try:
+                arguments = json.loads(call["function"]["arguments"] or "{}")
+                if tool_name not in LOCAL_TOOLS or not isinstance(arguments, dict) or not call["id"]:
+                    raise ValueError("Requested tool or arguments are invalid")
+                output: Any = LOCAL_TOOLS[tool_name](**arguments)
+                tools_executed.append(tool_name)
+                if isinstance(output, dict):
+                    tool_results.append((tool_name, output))
+                record_tool_access("groq", tool_name, True, (start_timer() - started) * 1000)
+            except Exception as exc:
+                output = {"error": str(exc)}
+                record_tool_access("groq", tool_name or "unknown", False, (start_timer() - started) * 1000, str(exc))
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": json.dumps(output, ensure_ascii=False, default=str),
+                }
+            )
+    raise RuntimeError("Groq exceeded the maximum permitted tool-calling rounds")
 
 
 def run_gemini_agent(user_message: str, chat_history: list[dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -296,4 +443,6 @@ def run_llm_agent(provider: str, user_message: str, chat_history: list[dict[str,
         return run_mistral_agent(user_message, chat_history)
     if provider == "gemini":
         return run_gemini_agent(user_message, chat_history)
+    if provider == "groq":
+        return run_groq_agent(user_message, chat_history)
     raise AgentConfigurationError(f"Unsupported LLM provider: {provider}")

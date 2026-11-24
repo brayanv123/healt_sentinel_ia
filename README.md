@@ -21,3 +21,11 @@ pyproject.toml           # uv dependencies and project configuration
    ```
 
 3. Open `http://localhost:8000/`.
+
+### Full database scan sampling
+
+`GET /scan/full-database` uses stratified simple random sampling without
+replacement: each table containing text columns is treated as a stratum and
+every row in that table has the same chance of selection. The implementation
+uses streaming reservoir sampling, so it does not depend on physical row order
+or use `ORDER BY RAND()`. Pass `random_seed` to reproduce a particular sample.

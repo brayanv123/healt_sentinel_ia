@@ -15,6 +15,7 @@ from .agent import (
     AgentProviderError,
     AgentRateLimitError,
     gemini_is_configured,
+    groq_is_configured,
     mistral_is_configured,
     run_llm_agent,
 )
@@ -80,26 +81,31 @@ def health() -> dict[str, Any]:
         errors["presidio"] = str(exc)
     mistral = mistral_is_configured()
     gemini = gemini_is_configured()
+    groq = groq_is_configured()
     if not mistral:
         errors["mistral"] = "MISTRAL_API_KEY is not configured"
     if not gemini:
         errors["gemini"] = "GEMINI_API_KEY is not configured"
+    if not groq:
+        errors["groq"] = "GROQ_API_KEY is not configured"
     return {
-        "status": "ok" if db and nlp and (mistral or gemini) else "degraded",
+        "status": "ok" if db and nlp and (mistral or gemini or groq) else "degraded",
         "mysql_connected": db,
         "spacy_loaded": nlp,
         "mistral_ready": mistral,
         "gemini_ready": gemini,
+        "groq_ready": groq,
         # Kept for existing API consumers.
         "presidio_available": nlp,
         "mistral_configured": mistral,
+        "groq_configured": groq,
         "errors": errors,
     }
 
 
 @app.post("/chat", response_model=ChatResponse)
 def chat(payload: ChatRequest) -> dict[str, Any]:
-    """Conversational OpenEMR privacy auditor with locally executed Mistral tools."""
+    """Conversational OpenEMR privacy auditor with locally executed LLM tools."""
     try:
         return run_llm_agent(payload.provider, payload.message, [message.model_dump() for message in payload.history])
     except AgentConfigurationError as exc:
@@ -197,10 +203,14 @@ def get_phi_analysis(sample_limit: int = Query(100, ge=1, le=1000)) -> dict[str,
 
 
 @app.get("/scan/full-database")
-def get_full_database_scan(sample_per_table: int = Query(30, ge=1, le=100), workers: int | None = Query(None, ge=1, le=8)) -> dict[str, Any]:
-    """Scan text-column samples across OpenEMR without returning raw PHI."""
+def get_full_database_scan(
+    sample_per_table: int = Query(30, ge=1, le=100),
+    workers: int | None = Query(None, ge=1, le=8),
+    random_seed: int | None = Query(None),
+) -> dict[str, Any]:
+    """Randomly sample text-column tables without returning raw PHI."""
     try:
-        return scan_full_database(sample_per_table, workers)
+        return scan_full_database(sample_per_table, workers, random_seed)
     except Exception as exc:
         raise _http_error(exc) from exc
 

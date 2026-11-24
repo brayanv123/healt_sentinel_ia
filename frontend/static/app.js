@@ -258,9 +258,10 @@ async function checkHealth() {
     setBadge("spacy", Boolean(health.spacy_loaded));
     setBadge("mistral", Boolean(health.mistral_ready));
     setBadge("gemini", Boolean(health.gemini_ready));
+    setBadge("groq", Boolean(health.groq_ready));
     showError(health.status === "ok" ? "" : "One or more backend services need configuration.");
   } catch (error) {
-    ["mysql", "spacy", "mistral", "gemini"].forEach((name) => setBadge(name, false));
+    ["mysql", "spacy", "mistral", "gemini", "groq"].forEach((name) => setBadge(name, false));
     showError(`Cannot reach API at ${state.baseUrl}: ${error.message}`);
   } finally {
     healthInFlight = false;
@@ -383,7 +384,7 @@ elements.provider.addEventListener("change", () => {
   store("sentinelLlmProvider", state.provider);
   addMessage(
     "assistant",
-    `Switched to **${state.provider === "gemini" ? "Google Gemini" : "Mistral AI"}**. Conversation context was cleared.`,
+    `Switched to **${({ mistral: "Mistral AI", gemini: "Google Gemini", groq: "Qwen 3.8 27B (Groq)" })[state.provider] || state.provider}**. Conversation context was cleared.`,
   );
 });
 

@@ -2,11 +2,12 @@
 
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import random
 from typing import Any
 
 from . import analytics
 from .config import settings
-from .database import fetch_all, quote_identifier
+from .database import fetch_all, iter_rows, quote_identifier
 from .pii import anonymize, detect, detect_multilingual
 from .phi import analyze_phi_exposure, scan_phi_text
 
@@ -50,12 +51,43 @@ def detect_anomaly_logs(contamination: float = 0.05) -> dict[str, Any]:
     return analytics.anomaly_logs(contamination)
 
 
-def _scan_table_sample(table_name: str, columns: list[str], sample_per_table: int) -> dict[str, Any]:
-    """Fetch one sample per table and analyze each sampled row once."""
+def _reservoir_sample(rows: Any, sample_size: int, rng: random.Random) -> tuple[list[dict[str, Any]], int]:
+    """Draw an exact uniform sample without replacement from a row stream.
+
+    Algorithm R keeps at most ``sample_size`` rows in memory.  After seeing
+    N rows, every subset of that size has equal probability, regardless of
+    the database's physical row order.
+    """
+    reservoir: list[dict[str, Any]] = []
+    population_size = 0
+    for population_size, row in enumerate(rows, start=1):
+        if population_size <= sample_size:
+            reservoir.append(row)
+            continue
+        replacement_index = rng.randrange(population_size)
+        if replacement_index < sample_size:
+            reservoir[replacement_index] = row
+    return reservoir, population_size
+
+
+def _scan_table_sample(
+    table_name: str,
+    columns: list[str],
+    sample_per_table: int,
+    random_seed: int | None,
+) -> dict[str, Any]:
+    """Analyze a simple random sample without replacement from one table."""
     projection = ", ".join(quote_identifier(column) for column in columns)
-    rows = fetch_all(
-        f"SELECT {projection} FROM {quote_identifier(table_name)} LIMIT %s",
-        (sample_per_table,),
+    # Define the sampling frame as rows that actually contain text. This makes
+    # the reported population and the PII rate refer to the same universe.
+    has_text = " OR ".join(f"{quote_identifier(column)} IS NOT NULL" for column in columns)
+    # A table-specific seed makes an explicitly seeded multi-table scan
+    # reproducible while keeping each table's random stream independent.
+    rng = random.Random(f"{random_seed}:{table_name}") if random_seed is not None else random.Random()
+    rows, population_size = _reservoir_sample(
+        iter_rows(f"SELECT {projection} FROM {quote_identifier(table_name)} WHERE {has_text}"),
+        sample_per_table,
+        rng,
     )
     type_counts: Counter[str] = Counter()
     rows_with_pii = 0
@@ -69,14 +101,28 @@ def _scan_table_sample(table_name: str, columns: list[str], sample_per_table: in
         if findings:
             rows_with_pii += 1
             type_counts.update(finding["entity_type"] for finding in findings)
-    return {"table": table_name, "columns": columns, "rows_scanned": len(rows), "rows_with_pii": rows_with_pii, "type_counts": type_counts}
+    return {
+        "table": table_name,
+        "columns": columns,
+        "population_rows": population_size,
+        "rows_scanned": len(rows),
+        "rows_with_pii": rows_with_pii,
+        "type_counts": type_counts,
+    }
 
 
-def scan_full_database(sample_per_table: int = 30, workers: int | None = None) -> dict[str, Any]:
-    """Read samples from all text columns and summarize PII findings.
+def scan_full_database(
+    sample_per_table: int = 30,
+    workers: int | None = None,
+    random_seed: int | None = None,
+) -> dict[str, Any]:
+    """Use stratified simple random samples to summarize PII findings.
 
-    Metadata is obtained from INFORMATION_SCHEMA and every data query remains a SELECT.
-    Values themselves are never returned, avoiding PHI disclosure through this tool.
+    Each text-bearing table is a stratum.  Algorithm R streams every row and
+    produces an exact simple random sample without replacement per stratum;
+    it therefore avoids the order bias of ``LIMIT`` and the database sort
+    cost of ``ORDER BY RAND()``. Metadata and data access remain SELECT-only,
+    and sampled values are never returned.
     """
     if not 1 <= sample_per_table <= 100:
         raise ValueError("sample_per_table must be between 1 and 100")
@@ -89,7 +135,7 @@ def scan_full_database(sample_per_table: int = 30, workers: int | None = None) -
         "('char', 'varchar', 'tinytext', 'text', 'mediumtext', 'longtext')",
         (settings.mysql_database,),
     )
-    columns_scanned = rows_scanned = contaminated_rows = 0
+    columns_scanned = rows_scanned = contaminated_rows = population_rows = 0
     type_counts: Counter[str] = Counter()
     affected_columns: list[dict[str, Any]] = []
     tables: dict[str, list[str]] = {}
@@ -99,11 +145,12 @@ def scan_full_database(sample_per_table: int = 30, workers: int | None = None) -
     if text_columns:
         detect("", "en")
     parallel_workers = min(worker_count, len(tables) or 1)
-    jobs = [(table, columns, sample_per_table) for table, columns in tables.items()]
+    jobs = [(table, columns, sample_per_table, random_seed) for table, columns in tables.items()]
     def consume(results: Any) -> None:
-        nonlocal columns_scanned, rows_scanned, contaminated_rows
+        nonlocal columns_scanned, rows_scanned, contaminated_rows, population_rows
         for result in results:
             columns_scanned += len(result["columns"])
+            population_rows += result["population_rows"]
             rows_scanned += result["rows_scanned"]
             contaminated_rows += result["rows_with_pii"]
             type_counts.update(result["type_counts"])
@@ -117,11 +164,15 @@ def scan_full_database(sample_per_table: int = 30, workers: int | None = None) -
             consume(executor.map(lambda job: _scan_table_sample(*job), jobs))
     return {
         "text_columns_scanned": columns_scanned,
+        "population_rows_across_tables": population_rows,
         "rows_scanned": rows_scanned,
         "rows_with_pii": contaminated_rows,
         "pii_type_breakdown": dict(type_counts),
         "affected_columns": affected_columns,
         "parallel_workers": parallel_workers,
+        "sample_method": "stratified_simple_random_without_replacement_reservoir",
+        "sample_per_table_requested": sample_per_table,
+        "random_seed": random_seed,
     }
 
 
@@ -151,7 +202,7 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {"type": "function", "function": {"name": "calculate_k_anonymity", "description": "Calcula k-anonimato y riesgo de fiscal para patient_data.", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}},
     {"type": "function", "function": {"name": "run_sampling_audit", "description": "Audita PII en una muestra de notas form_encounter.reason con IC Wilson 95%.", "parameters": {"type": "object", "properties": {"sample_size": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100}}, "additionalProperties": False}}},
     {"type": "function", "function": {"name": "detect_anomaly_logs", "description": "Detecta sesiones anómalas en logs de acceso OpenEMR.", "parameters": {"type": "object", "properties": {"contamination": {"type": "number", "exclusiveMinimum": 0, "maximum": 0.5, "default": 0.05}}, "additionalProperties": False}}},
-    {"type": "function", "function": {"name": "scan_full_database", "description": "Escanea una muestra por tabla y analiza cada fila una sola vez, sin devolver valores PHI.", "parameters": {"type": "object", "properties": {"sample_per_table": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30}, "workers": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Opcional; omitir para usar MAX_DB_SCAN_WORKERS."}}, "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "scan_full_database", "description": "Escanea una muestra aleatoria simple sin reemplazo en cada tabla de texto, sin devolver valores PHI.", "parameters": {"type": "object", "properties": {"sample_per_table": {"type": "integer", "minimum": 1, "maximum": 100, "default": 30}, "workers": {"type": "integer", "minimum": 1, "maximum": 8, "description": "Opcional; omitir para usar MAX_DB_SCAN_WORKERS."}, "random_seed": {"type": "integer", "description": "Opcional. Semilla para repetir exactamente la selección aleatoria."}}, "additionalProperties": False}}},
 ]
 
 # Add PHI-specific schemas after the legacy schemas to preserve existing clients.
